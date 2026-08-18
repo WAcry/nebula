@@ -83,15 +83,11 @@ impl ProxyLink {
             }
             return Ok(Self::Jump(target.to_owned()));
         }
-        if let Some(rest) = strip_prefix_ignore_case(value, "command:") {
-            let command = rest.trim();
-            if command.is_empty() {
-                return Err("command: 后面需要填写代理命令".to_owned());
-            }
-            if !command.contains("%h") || !command.contains("%p") {
-                return Err("自定义代理命令必须同时包含 %h（目标主机）和 %p（目标端口）".to_owned());
-            }
-            return Ok(Self::Command(command.to_owned()));
+        if strip_prefix_ignore_case(value, "command:").is_some() {
+            return Err(
+                "全局 command: 代理已移除；请在 ~/.ssh/config 的目标 Host 下配置 ProxyCommand"
+                    .to_owned(),
+            );
         }
         if value.contains("://") {
             return ProxyServer::parse_url(value).map(Self::Server);
@@ -126,11 +122,6 @@ fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str>
 /// 「指定代理」的子模式并回显当前跳板；真值解析仍走 [`ProxyLink::parse`]。
 pub fn jump_target(value: &str) -> Option<&str> {
     strip_prefix_ignore_case(value.trim(), "jump:").map(str::trim)
-}
-
-/// 返回 `command:` 后的命令正文；设置页用它派生子模式并隐藏持久化前缀。
-pub fn command_target(value: &str) -> Option<&str> {
-    strip_prefix_ignore_case(value.trim(), "command:").map(str::trim)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,28 +281,69 @@ impl Drop for CommandStream {
     }
 }
 
-fn render_proxy_command(template: &str, target_host: &str, target_port: u16) -> io::Result<String> {
-    // 用户命令本身是受信设置，但 `%h` 来自 SSH 配置。限制替换值字符集，
-    // 防止恶意 Host 借 shell 元字符改变用户原本配置的命令。
-    if target_host.is_empty()
-        || !target_host
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ':'))
-    {
-        return Err(proxy_err("自定义代理命令的目标主机包含不安全字符"));
+fn proxy_token_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ':' | '@' | '\\' | '+')
+        })
+}
+
+pub struct ProxyCommandContext<'a> {
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub original_host: &'a str,
+    pub remote_user: &'a str,
+}
+
+/// 展开 OpenSSH ProxyCommand 占位符。只替换命令里实际出现的 token：
+/// `%h` 主机、`%p` 端口、`%n` 命令行原始主机、`%r` 远程用户、`%%` 字面 `%`。
+fn render_proxy_command(template: &str, context: ProxyCommandContext<'_>) -> io::Result<String> {
+    // 用户命令本身是受信设置，但替换值来自 SSH 配置。限制字符集，防止
+    // 恶意 Host 借 shell 元字符改变用户原本配置的命令。
+    let port = context.target_port.to_string();
+    let mut out = String::with_capacity(template.len() + context.target_host.len() + 8);
+    let mut chars = template.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('h') => {
+                if !proxy_token_safe(context.target_host) {
+                    return Err(proxy_err("ProxyCommand 的目标主机包含不安全字符"));
+                }
+                out.push_str(context.target_host);
+            },
+            Some('p') => out.push_str(&port),
+            Some('n') => {
+                if !proxy_token_safe(context.original_host) {
+                    return Err(proxy_err("ProxyCommand 的原始主机名包含不安全字符"));
+                }
+                out.push_str(context.original_host);
+            },
+            Some('r') => {
+                if !proxy_token_safe(context.remote_user) {
+                    return Err(proxy_err("ProxyCommand 的远程用户名包含不安全字符"));
+                }
+                out.push_str(context.remote_user);
+            },
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            },
+            None => out.push('%'),
+        }
     }
-    if !template.contains("%h") || !template.contains("%p") {
-        return Err(proxy_err("自定义代理命令必须同时包含 %h 和 %p"));
-    }
-    Ok(template.replace("%h", target_host).replace("%p", &target_port.to_string()))
+    Ok(out)
 }
 
 pub async fn connect_command(
     template: &str,
-    target_host: &str,
-    target_port: u16,
+    context: ProxyCommandContext<'_>,
 ) -> io::Result<CommandStream> {
-    let rendered = render_proxy_command(template, target_host, target_port)?;
+    let rendered = render_proxy_command(template, context)?;
     #[cfg(windows)]
     let mut command = {
         let mut command = tokio::process::Command::new("cmd.exe");
@@ -902,20 +934,41 @@ mod tests {
         assert!(ProxyLink::parse("jump: ").is_err());
         assert!(ProxyLink::parse("ftp://x").is_err());
         assert_eq!(ProxyLink::Jump("bastion".into()).identity(), "jump:bastion");
-        assert_eq!(
-            ProxyLink::parse("command:corkscrew proxy 8080 %h %p"),
-            Ok(ProxyLink::Command("corkscrew proxy 8080 %h %p".to_owned()))
-        );
+        assert!(ProxyLink::parse("command:corkscrew proxy 8080 %h %p").is_err());
         assert!(ProxyLink::parse("command:nc proxy 8080").is_err(), "缺占位符必须报错");
     }
 
     #[test]
     fn proxy_command_replaces_only_valid_target_placeholders() {
+        fn context<'a>(
+            target_host: &'a str,
+            target_port: u16,
+            original_host: &'a str,
+            remote_user: &'a str,
+        ) -> ProxyCommandContext<'a> {
+            ProxyCommandContext { target_host, target_port, original_host, remote_user }
+        }
         assert_eq!(
-            render_proxy_command("tool --host %h --port %p", "vps.example.com", 2222).unwrap(),
+            render_proxy_command(
+                "tool --host %h --port %p",
+                context("vps.example.com", 2222, "prod", "deploy"),
+            )
+            .unwrap(),
             "tool --host vps.example.com --port 2222"
         );
-        assert!(render_proxy_command("tool %h %p", "bad host&whoami", 22).is_err());
+        assert_eq!(
+            render_proxy_command("coder %h", context("host", 22, "alias", "user")).unwrap(),
+            "coder host"
+        );
+        assert_eq!(
+            render_proxy_command("tool %n %r %%h", context("host", 22, "alias", r"d\u")).unwrap(),
+            r"tool alias d\u %h"
+        );
+        assert!(render_proxy_command("tool %h %p", context("bad&", 22, "a", "u")).is_err());
+        assert_eq!(
+            render_proxy_command("tool %%h", context("bad&", 22, "a", "u")).unwrap(),
+            "tool %h"
+        );
     }
 
     #[test]

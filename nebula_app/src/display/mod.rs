@@ -1874,8 +1874,8 @@ pub struct Display {
     /// 聚焦的 SSH 代理输入框（0=代理地址 1=绕过列表；正文直接编辑
     /// `nebula_ssh_proxy_url` / `nebula_ssh_proxy_no_proxy`，失焦提交落盘）。
     pub(crate) nebula_ssh_proxy_focus: Option<usize>,
-    /// 手动地址、绕过列表、自定义命令三个输入框的光标/选区。
-    nebula_ssh_proxy_cursor: [ui::text_field::TextCursor; 3],
+    /// 手动地址、绕过列表两个输入框的光标/选区。
+    nebula_ssh_proxy_cursor: [ui::text_field::TextCursor; 2],
     /// 聚焦那一刻的原值快照，Esc 取消编辑时还原。
     nebula_ssh_proxy_backup: [String; 2],
     /// 指定代理列表的选中项。非发现项可由持久化 URL 前缀恢复；发现项在
@@ -2576,8 +2576,6 @@ impl Display {
         display.nebula_ssh_proxy_choice =
             if crate::ssh_proxy::jump_target(&display.nebula_ssh_proxy_url).is_some() {
                 settings::ProxyChoice::Jump
-            } else if crate::ssh_proxy::command_target(&display.nebula_ssh_proxy_url).is_some() {
-                settings::ProxyChoice::Command
             } else {
                 settings::ProxyChoice::Manual
             };
@@ -3758,14 +3756,11 @@ impl Display {
                 if self.nebula_ssh_proxy_choice == settings::ProxyChoice::Manual {
                     settings::manual_proxy_parts(&self.nebula_ssh_proxy_url).1.to_owned()
                 } else {
-                    // 旧版全局 jump:/command: 继续在后端生效，但精简页不把
-                    // 这些高级编码伪装成普通 host:port。
+                    // 旧版全局 jump: 继续在后端生效，但精简页不把它
+                    // 伪装成普通 host:port。
                     String::new()
                 },
                 self.nebula_ssh_proxy_no_proxy.clone(),
-                crate::ssh_proxy::command_target(&self.nebula_ssh_proxy_url)
-                    .unwrap_or("")
-                    .to_owned(),
             ],
             ssh_proxy_cursors: self.nebula_ssh_proxy_cursor.clone(),
             ssh_proxy_focus: self.nebula_ssh_proxy_focus,
@@ -5940,8 +5935,8 @@ impl Display {
         self.window.request_redraw();
     }
 
-    /// 指定代理列表选择：发现项在前，随后依次为手动、SSH 跳板、自定义
-    /// 命令。切换方式时清空共享 URL，避免解析层拾取已不可见的残值。
+    /// 指定代理列表选择：发现项在前，随后依次为手动、SSH 跳板。
+    /// 切换方式时清空共享 URL，避免解析层拾取已不可见的残值。
     pub fn set_ssh_proxy_link_pick(&mut self, index: usize) {
         let found_count = self.nebula_local_proxies.len();
         let choice = if index < found_count {
@@ -5950,7 +5945,6 @@ impl Display {
             match index - found_count {
                 0 => settings::ProxyChoice::Manual,
                 1 => settings::ProxyChoice::Jump,
-                2 => settings::ProxyChoice::Command,
                 _ => return,
             }
         };
@@ -6007,8 +6001,6 @@ impl Display {
             .unwrap_or_else(|| {
                 if crate::ssh_proxy::jump_target(&self.nebula_ssh_proxy_url).is_some() {
                     settings::ProxyChoice::Jump
-                } else if crate::ssh_proxy::command_target(&self.nebula_ssh_proxy_url).is_some() {
-                    settings::ProxyChoice::Command
                 } else {
                     settings::ProxyChoice::Manual
                 }
@@ -6310,7 +6302,7 @@ impl Display {
     /// 聚焦某个代理输入框；先提交上一个（点击切换即失焦保存）。编辑直接
     /// 发生在持久镜像字段上，快照留给 Esc 还原。
     pub fn focus_ssh_proxy_field(&mut self, index: usize) {
-        let index = index.min(2);
+        let index = index.min(1);
         if self.nebula_ssh_proxy_focus == Some(index) {
             return;
         }
@@ -6331,7 +6323,7 @@ impl Display {
             },
             0 => "",
             1 => &self.nebula_ssh_proxy_no_proxy,
-            _ => crate::ssh_proxy::command_target(&self.nebula_ssh_proxy_url).unwrap_or(""),
+            _ => "",
         }
     }
 
@@ -6343,12 +6335,12 @@ impl Display {
                     settings::manual_proxy_value(self.nebula_ssh_proxy_protocol, &field);
             },
             1 => self.nebula_ssh_proxy_no_proxy = field,
-            _ => self.nebula_ssh_proxy_url = format!("command:{field}"),
+            _ => {},
         }
     }
 
     pub fn ssh_proxy_cursor(&self, index: usize) -> &ui::text_field::TextCursor {
-        &self.nebula_ssh_proxy_cursor[index.min(2)]
+        &self.nebula_ssh_proxy_cursor[index.min(1)]
     }
 
     pub fn ssh_proxy_field_push(&mut self, ch: char) {
@@ -6357,7 +6349,7 @@ impl Display {
 
     pub fn ssh_proxy_field_paste(&mut self, text: &str) {
         let Some(index) = self.nebula_ssh_proxy_focus else { return };
-        // 手动 URL 无空白；绕过列表与命令允许空格。控制字符统一丢弃。
+        // 手动 URL 无空白；绕过列表允许空格。控制字符统一丢弃。
         let clean: String = text
             .chars()
             .filter(|ch| !ch.is_control() && !(index == 0 && ch.is_whitespace()))
@@ -6439,7 +6431,7 @@ impl Display {
     /// 点击定位：把窗口内的落点换算回全文字符索引。窗口逻辑与
     /// [`settings::ssh_proxy_input_rect`] / 渲染侧的尾窗口一致。
     pub fn ssh_proxy_field_place(&mut self, index: usize, x: f32, extend: bool) {
-        let index = index.min(2);
+        let index = index.min(1);
         if self.nebula_ssh_proxy_focus != Some(index) {
             return;
         }
@@ -6492,12 +6484,6 @@ impl Display {
         }
         self.nebula_ssh_proxy_url = self.nebula_ssh_proxy_url.trim().to_owned();
         self.nebula_ssh_proxy_no_proxy = self.nebula_ssh_proxy_no_proxy.trim().to_owned();
-        if self.nebula_ssh_proxy_choice == settings::ProxyChoice::Command {
-            let command =
-                crate::ssh_proxy::command_target(&self.nebula_ssh_proxy_url).unwrap_or("").trim();
-            self.nebula_ssh_proxy_url =
-                if command.is_empty() { String::new() } else { format!("command:{command}") };
-        }
         self.persist_nebula_settings();
         self.pending_update.dirty = true;
     }
@@ -8036,8 +8022,6 @@ impl Display {
             .unwrap_or_else(|| {
                 if crate::ssh_proxy::jump_target(&self.nebula_ssh_proxy_url).is_some() {
                     settings::ProxyChoice::Jump
-                } else if crate::ssh_proxy::command_target(&self.nebula_ssh_proxy_url).is_some() {
-                    settings::ProxyChoice::Command
                 } else {
                     settings::ProxyChoice::Manual
                 }
