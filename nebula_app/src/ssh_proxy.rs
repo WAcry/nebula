@@ -20,6 +20,7 @@ use std::process::Stdio;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use log::warn;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -83,15 +84,11 @@ impl ProxyLink {
             }
             return Ok(Self::Jump(target.to_owned()));
         }
-        if let Some(rest) = strip_prefix_ignore_case(value, "command:") {
-            let command = rest.trim();
-            if command.is_empty() {
-                return Err("command: 后面需要填写代理命令".to_owned());
-            }
-            if !command.contains("%h") || !command.contains("%p") {
-                return Err("自定义代理命令必须同时包含 %h（目标主机）和 %p（目标端口）".to_owned());
-            }
-            return Ok(Self::Command(command.to_owned()));
+        if strip_prefix_ignore_case(value, "command:").is_some() {
+            return Err(
+                "全局 command: 代理已移除；请在 ~/.ssh/config 的目标 Host 下配置 ProxyCommand"
+                    .to_owned(),
+            );
         }
         if value.contains("://") {
             return ProxyServer::parse_url(value).map(Self::Server);
@@ -126,11 +123,6 @@ fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str>
 /// 「指定代理」的子模式并回显当前跳板；真值解析仍走 [`ProxyLink::parse`]。
 pub fn jump_target(value: &str) -> Option<&str> {
     strip_prefix_ignore_case(value.trim(), "jump:").map(str::trim)
-}
-
-/// 返回 `command:` 后的命令正文；设置页用它派生子模式并隐藏持久化前缀。
-pub fn command_target(value: &str) -> Option<&str> {
-    strip_prefix_ignore_case(value.trim(), "command:").map(str::trim)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,32 +282,110 @@ impl Drop for CommandStream {
     }
 }
 
-fn render_proxy_command(template: &str, target_host: &str, target_port: u16) -> io::Result<String> {
-    // 用户命令本身是受信设置，但 `%h` 来自 SSH 配置。限制替换值字符集，
-    // 防止恶意 Host 借 shell 元字符改变用户原本配置的命令。
-    if target_host.is_empty()
-        || !target_host
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ':'))
-    {
-        return Err(proxy_err("自定义代理命令的目标主机包含不安全字符"));
+/// 替换值来自用户自己的 `~/.ssh/config`，和 `ProxyCommand` 本身同等可信——
+/// OpenSSH 也不校验它们。这里只挡会改变命令结构的两类字符：控制字符能截断
+/// 命令行，双引号能改变 argv 边界。Unicode 主机名与 `fe80::1%12` 这类作用域
+/// 地址都是 OpenSSH 会正常展开的值，不该被拒。
+fn proxy_token_safe(value: &str) -> bool {
+    !value.is_empty() && !value.contains('"') && !value.chars().any(char::is_control)
+}
+
+pub struct ProxyCommandContext<'a> {
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub original_host: &'a str,
+    pub remote_user: &'a str,
+}
+
+/// 展开 OpenSSH ProxyCommand 占位符。只替换命令里实际出现的 token：
+/// `%h` 主机、`%p` 端口、`%n` 命令行原始主机、`%r` 远程用户、`%%` 字面 `%`。
+fn render_proxy_command(template: &str, context: ProxyCommandContext<'_>) -> io::Result<String> {
+    let port = context.target_port.to_string();
+    let mut out = String::with_capacity(template.len() + context.target_host.len() + 8);
+    let mut chars = template.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('h') => {
+                if !proxy_token_safe(context.target_host) {
+                    return Err(proxy_err("ProxyCommand 的目标主机包含不安全字符"));
+                }
+                out.push_str(context.target_host);
+            },
+            Some('p') => out.push_str(&port),
+            Some('n') => {
+                if !proxy_token_safe(context.original_host) {
+                    return Err(proxy_err("ProxyCommand 的原始主机名包含不安全字符"));
+                }
+                out.push_str(context.original_host);
+            },
+            Some('r') => {
+                if !proxy_token_safe(context.remote_user) {
+                    return Err(proxy_err("ProxyCommand 的远程用户名包含不安全字符"));
+                }
+                out.push_str(context.remote_user);
+            },
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            },
+            None => out.push('%'),
+        }
     }
-    if !template.contains("%h") || !template.contains("%p") {
-        return Err(proxy_err("自定义代理命令必须同时包含 %h 和 %p"));
+    Ok(out)
+}
+
+/// 按 `CreateProcessW` 的规则切出可执行文件与命令行余部：带引号的程序名到
+/// 下一个引号结束，否则到第一个空白结束。
+#[cfg(windows)]
+fn split_command_line(command_line: &str) -> Option<(&str, &str)> {
+    let command_line = command_line.trim_start();
+    let (program, rest) = match command_line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?,
+        None => command_line.split_once(char::is_whitespace).unwrap_or((command_line, "")),
+    };
+    if program.is_empty() {
+        return None;
     }
-    Ok(template.replace("%h", target_host).replace("%p", &target_port.to_string()))
+    Some((program, rest.trim_start()))
+}
+
+/// ProxyCommand 的诊断信息只走 stderr（未登录、agent 未就绪……）。丢掉它，
+/// 启动之后才失败的命令就只表现为一个没有解释的 SSH EOF。
+async fn log_command_stderr(stderr: tokio::process::ChildStderr) {
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(stderr).lines();
+    // 设上限：刷屏的命令不该淹没日志。
+    for _ in 0..64 {
+        match lines.next_line().await {
+            Ok(Some(line)) if !line.trim().is_empty() => warn!("代理命令: {}", line.trim_end()),
+            Ok(Some(_)) => {},
+            _ => return,
+        }
+    }
 }
 
 pub async fn connect_command(
     template: &str,
-    target_host: &str,
-    target_port: u16,
+    context: ProxyCommandContext<'_>,
 ) -> io::Result<CommandStream> {
-    let rendered = render_proxy_command(template, target_host, target_port)?;
+    let rendered = render_proxy_command(template, context)?;
+    // Windows OpenSSH 不套 shell：展开 token 后直接 CreateProcessW。这里也必须
+    // 原样下传命令行，否则 Rust 的参数引用规则（内层 `"` 加反斜杠）与 cmd.exe
+    // 的规则冲突，带空格的程序路径和带引号的参数都会被拆坏。显式写
+    // `cmd.exe /c ...` 的配置照旧按用户的意思启用 shell。
     #[cfg(windows)]
     let mut command = {
-        let mut command = tokio::process::Command::new("cmd.exe");
-        command.args(["/D", "/S", "/C", &rendered]);
+        let (program, arguments) =
+            split_command_line(&rendered).ok_or_else(|| proxy_err("代理命令为空"))?;
+        let mut command = tokio::process::Command::new(program);
+        if !arguments.is_empty() {
+            command.raw_arg(arguments);
+        }
         command.creation_flags(0x08000000);
         command
     };
@@ -328,12 +398,15 @@ pub async fn connect_command(
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| proxy_err(&format!("无法启动自定义代理命令: {err}")))?;
     let stdin = child.stdin.take().ok_or_else(|| proxy_err("自定义代理命令没有 stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| proxy_err("自定义代理命令没有 stdout"))?;
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(log_command_stderr(stderr));
+    }
     Ok(CommandStream { child, stdin, stdout })
 }
 
@@ -902,20 +975,110 @@ mod tests {
         assert!(ProxyLink::parse("jump: ").is_err());
         assert!(ProxyLink::parse("ftp://x").is_err());
         assert_eq!(ProxyLink::Jump("bastion".into()).identity(), "jump:bastion");
-        assert_eq!(
-            ProxyLink::parse("command:corkscrew proxy 8080 %h %p"),
-            Ok(ProxyLink::Command("corkscrew proxy 8080 %h %p".to_owned()))
-        );
+        assert!(ProxyLink::parse("command:corkscrew proxy 8080 %h %p").is_err());
         assert!(ProxyLink::parse("command:nc proxy 8080").is_err(), "缺占位符必须报错");
     }
 
     #[test]
     fn proxy_command_replaces_only_valid_target_placeholders() {
+        fn context<'a>(
+            target_host: &'a str,
+            target_port: u16,
+            original_host: &'a str,
+            remote_user: &'a str,
+        ) -> ProxyCommandContext<'a> {
+            ProxyCommandContext { target_host, target_port, original_host, remote_user }
+        }
         assert_eq!(
-            render_proxy_command("tool --host %h --port %p", "vps.example.com", 2222).unwrap(),
+            render_proxy_command(
+                "tool --host %h --port %p",
+                context("vps.example.com", 2222, "prod", "deploy"),
+            )
+            .unwrap(),
             "tool --host vps.example.com --port 2222"
         );
-        assert!(render_proxy_command("tool %h %p", "bad host&whoami", 22).is_err());
+        assert_eq!(
+            render_proxy_command("coder %h", context("host", 22, "alias", "user")).unwrap(),
+            "coder host"
+        );
+        assert_eq!(
+            render_proxy_command("tool %n %r %%h", context("host", 22, "alias", r"d\u")).unwrap(),
+            r"tool alias d\u %h"
+        );
+        // OpenSSH 会正常展开的值不该被拒：Unicode 别名、作用域 IPv6 地址。
+        assert_eq!(
+            render_proxy_command(
+                "helper --alias %n --host %h",
+                context("fe80::1%12", 22, "测试", "user"),
+            )
+            .unwrap(),
+            "helper --alias 测试 --host fe80::1%12"
+        );
+        assert!(
+            render_proxy_command("tool %h %p", context("a\"b", 22, "a", "u")).is_err(),
+            "引号会改变 argv 边界"
+        );
+        assert_eq!(
+            render_proxy_command("tool %%h", context("a\"b", 22, "a", "u")).unwrap(),
+            "tool %h"
+        );
+    }
+
+    /// Windows 上必须按 `CreateProcessW` 的规则切程序名，余部原样下传。
+    #[cfg(windows)]
+    #[test]
+    fn command_line_splits_program_from_raw_remainder() {
+        assert_eq!(
+            split_command_line(
+                r#""C:\Program Files\Proxy Tool\proxy.exe" --label "workspace one" h"#
+            ),
+            Some((r"C:\Program Files\Proxy Tool\proxy.exe", r#"--label "workspace one" h"#))
+        );
+        assert_eq!(
+            split_command_line("coder.exe ssh --stdio host"),
+            Some(("coder.exe", "ssh --stdio host"))
+        );
+        // 显式写在配置里的 cmd.exe 仍按用户的意思启用 shell 语义。
+        assert_eq!(
+            split_command_line("cmd.exe /c helper && other"),
+            Some(("cmd.exe", "/c helper && other"))
+        );
+        assert_eq!(split_command_line("  proxy.exe  "), Some(("proxy.exe", "")));
+        assert_eq!(split_command_line("   "), None);
+    }
+
+    /// 真正走一遍 Windows 启动过程：程序路径带空格，参数是带空格的引号参数。
+    /// 旧实现把整条命令交给 `cmd.exe`，Rust 会把内层 `"` 编码成 `\"`，而
+    /// cmd.exe 不认这套规则，于是命令启动失败或参数被拆错。
+    #[cfg(windows)]
+    #[test]
+    fn command_launch_keeps_spaced_program_and_quoted_argument() {
+        let directory = std::env::temp_dir().join("nebula proxy launch");
+        std::fs::create_dir_all(&directory).expect("临时目录");
+        let helper = directory.join("helper.exe");
+        // findstr 每台 Windows 都有：它只输出匹配整个引号参数的行，参数一旦
+        // 被拆坏，匹配结果就会不同。
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        std::fs::copy(format!(r"{system_root}\System32\findstr.exe"), &helper)
+            .expect("复制 helper");
+        let input = directory.join("input lines.txt");
+        std::fs::write(&input, "alpha\r\nbeta gamma delta\r\nomega\r\n").expect("输入文件");
+        let template = format!("\"{}\" \"beta %h\" \"{}\"", helper.display(), input.display());
+        let matched = block_on(async {
+            let mut stream = connect_command(&template, ProxyCommandContext {
+                target_host: "gamma",
+                target_port: 22,
+                original_host: "alias",
+                remote_user: "user",
+            })
+            .await
+            .expect("启动 helper");
+            let mut output = String::new();
+            stream.read_to_string(&mut output).await.expect("读取 helper 输出");
+            output
+        });
+        assert_eq!(matched.trim(), "beta gamma delta");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

@@ -19,6 +19,9 @@ This file contains changes that are not part of a numbered release yet.
 - Fixed PowerShell profiles created through the alternate profile path missing
   the Nebula command-completion integration.
 - Disabled the `fmt` command from Nebula's shell-injected command surface.
+- Fixed native SSH/SFTP ignoring OpenSSH `ProxyCommand` from `~/.ssh/config`.
+  `%h`, `%p`, `%n`, `%r`, and `%%` are supported; `ProxyJump` is unchanged.
+  The hidden legacy global `command:` proxy backend was removed.
 
 ### Improved
 
@@ -52,6 +55,9 @@ This file contains changes that are not part of a numbered release yet.
   时可用，不需要先发送一轮对话。
 - 修复通过备用 profile 路径创建的 PowerShell 没有命令补齐的问题。
 - 禁用 shell 注入命令面板中的 `fmt` 命令。
+- 修复原生 SSH/SFTP 忽略 `~/.ssh/config` 里 OpenSSH `ProxyCommand` 的问题。
+  支持 `%h` `%p` `%n` `%r` `%%`，既有 `ProxyJump` 行为不变，并移除隐藏的
+  旧版全局 `command:` 代理后端。
 
 ### 改进
 

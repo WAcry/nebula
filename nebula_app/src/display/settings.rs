@@ -301,7 +301,6 @@ pub enum ProxyChoice {
     #[default]
     Manual,
     Jump,
-    Command,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -731,7 +730,7 @@ pub enum SettingsHit {
     SshProxyProtocolOption(usize),
     /// 网络: 输入框（0=代理地址（手动填写展开行） 1=绕过列表）。
     SshProxyInput(usize),
-    /// 网络→指定代理: 列表单选行（先是本机发现，随后是三种其他方式）。
+    /// 网络→指定代理: 列表单选行（先是本机发现，随后是手动与 SSH 跳板）。
     SshProxyLinkPick(usize),
     /// 网络→指定代理: 重新执行本机协议握手扫描。
     SshProxyRescan,
@@ -3225,10 +3224,10 @@ pub(super) struct SettingsView {
     /// 最近一次同步动作的结果 `(message, is_error)`。
     pub(super) sync_status: Option<(String, bool)>,
     pub(super) sync_busy: bool,
-    /// 网络页：[手动地址, 绕过列表, 自定义命令] 输入原文 + 聚焦下标。
+    /// 网络页：[手动地址, 绕过列表] 输入原文 + 聚焦下标。
     pub(super) ssh_proxy_mode: crate::ssh_proxy::ProxyMode,
-    pub(super) ssh_proxy_inputs: [String; 3],
-    pub(super) ssh_proxy_cursors: [text_field::TextCursor; 3],
+    pub(super) ssh_proxy_inputs: [String; 2],
+    pub(super) ssh_proxy_cursors: [text_field::TextCursor; 2],
     pub(super) ssh_proxy_focus: Option<usize>,
     pub(super) ssh_proxy_protocol: ManualProxyProtocol,
     pub(super) ssh_proxy_choice: ProxyChoice,

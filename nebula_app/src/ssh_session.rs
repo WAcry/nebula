@@ -139,11 +139,13 @@ fn authentication_plan(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshDestination {
     pub original: String,
+    original_host: String,
     pub user: String,
     pub host: String,
     pub port: u16,
     identity_files: Vec<PathBuf>,
     proxy_jump: Option<String>,
+    proxy_command: Option<String>,
 }
 
 impl SshDestination {
@@ -160,11 +162,13 @@ impl SshDestination {
         let (host, port) = parse_host_port(host_port)?;
         Ok(Self {
             original,
+            original_host: host.clone(),
             user: user.to_owned(),
             host,
             port,
             identity_files: Vec::new(),
             proxy_jump: None,
+            proxy_command: None,
         })
     }
 
@@ -197,11 +201,13 @@ impl SshDestination {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "无法确定 SSH 用户名"))?;
         Ok(Self {
             original,
+            original_host: host.clone(),
             user,
             host,
             port,
             identity_files: default_identity_files(),
             proxy_jump: None,
+            proxy_command: None,
         })
     }
 
@@ -241,11 +247,13 @@ fn parse_host_port(host_port: &str) -> io::Result<(String, u16)> {
 }
 
 fn parse_resolved_config(original: &str, text: &str) -> Option<SshDestination> {
+    let original_host = original_host(original);
     let mut user = None;
     let mut host = None;
     let mut port = None;
     let mut identity_files = Vec::new();
     let mut proxy_jump = None;
+    let mut proxy_command = None;
     for line in text.lines() {
         let (key, value) = line.split_once(char::is_whitespace)?;
         let value = value.trim();
@@ -257,17 +265,35 @@ fn parse_resolved_config(original: &str, text: &str) -> Option<SshDestination> {
             "proxyjump" if !value.eq_ignore_ascii_case("none") => {
                 proxy_jump = Some(value.to_owned());
             },
+            "proxycommand" if !value.eq_ignore_ascii_case("none") => {
+                proxy_command = Some(value.to_owned());
+            },
             _ => {},
         }
     }
     Some(SshDestination {
         original: original.to_owned(),
+        original_host,
         user: user?,
         host: host?,
         port: port.unwrap_or(22),
         identity_files,
         proxy_jump,
+        proxy_command,
     })
+}
+
+/// `%n` 与连接池要的是命令行上的原始主机名。普通 `[user@]host` 参数里的冒号
+/// 属于主机名本身（OpenSSH 用 `-p` 指定端口，`Host prod:blue` 是合法别名），
+/// 只有 `ssh://` URI 才带端口分量。这个函数不返回错误：`%n` 的辅助信息解析
+/// 不出来，也不该作废一份已经成功的 `ssh -G` 结果。
+fn original_host(value: &str) -> String {
+    let value = value.trim();
+    let Some(uri) = value.strip_prefix("ssh://") else {
+        return value.rsplit_once('@').map_or(value, |(_, host)| host).to_owned();
+    };
+    let host_port = uri.rsplit_once('@').map_or(uri, |(_, host_port)| host_port);
+    parse_host_port(host_port).map_or_else(|_| host_port.to_owned(), |(host, _)| host)
 }
 
 fn find_ssh() -> PathBuf {
@@ -546,12 +572,27 @@ async fn authenticated_session_at<H: SshEventHost>(
     let proxy = resolve_network_proxy(&global, destination)
         .map_err(|err| format!("SSH 代理配置无效: {err}"))?;
     let key = match &proxy {
+        // `%n` 可让相同解析目标的别名启动不同传输，连接池必须区分。
+        Some(link @ crate::ssh_proxy::ProxyLink::Command(command)) if command.contains("%n") => {
+            format!(
+                "{}|{}|original-host:{}",
+                destination.pool_key(),
+                link.identity(),
+                destination.original_host
+            )
+        },
         Some(link) => format!("{}|{}", destination.pool_key(), link.identity()),
         None => destination.pool_key(),
     };
     if let Some(existing) = connection_pool().lock().await.get(&key).cloned() {
         if !existing.lock().await.is_closed() {
-            info!("复用已认证 SSH 连接: {key}");
+            match proxy.as_ref() {
+                // ProxyCommand 可能含凭据，不能记录完整连接池 key。
+                Some(crate::ssh_proxy::ProxyLink::Command(_)) => {
+                    info!("复用已认证 SSH 连接: {}", destination.pool_key());
+                },
+                _ => info!("复用已认证 SSH 连接: {key}"),
+            }
             // 复用不上报 Connect/Authenticate：这条路径是瞬时的，交给
             // 350ms 门槛把卡片整个吃掉，用户看到的就是直接出 prompt。
             return Ok(existing);
@@ -588,6 +629,15 @@ fn resolve_network_proxy(
     global: &crate::ssh_proxy::SshProxyConfig,
     destination: &SshDestination,
 ) -> Result<Option<crate::ssh_proxy::ProxyLink>, String> {
+    let proxy_jump =
+        destination.proxy_jump.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    if proxy_jump.is_none() {
+        if let Some(command) =
+            destination.proxy_command.as_deref().map(str::trim).filter(|value| !value.is_empty())
+        {
+            return Ok(Some(crate::ssh_proxy::ProxyLink::Command(command.to_owned())));
+        }
+    }
     global.resolve(destination.proxy_jump.as_deref(), &destination.host)
 }
 
@@ -680,10 +730,17 @@ async fn open_transport(
         },
         Some(ProxyLink::Command(command)) => {
             info!("经自定义命令连接 {}:{}", destination.host, destination.port);
-            let stream =
-                crate::ssh_proxy::connect_command(command, &destination.host, destination.port)
-                    .await
-                    .map_err(|err| format!("自定义代理命令启动失败: {err}"))?;
+            let stream = crate::ssh_proxy::connect_command(
+                command,
+                crate::ssh_proxy::ProxyCommandContext {
+                    target_host: &destination.host,
+                    target_port: destination.port,
+                    original_host: &destination.original_host,
+                    remote_user: &destination.user,
+                },
+            )
+            .await
+            .map_err(|err| format!("自定义代理命令启动失败: {err}"))?;
             Ok(client::connect_stream(config, stream, handler).await?)
         },
         None => {
@@ -1048,11 +1105,8 @@ async fn proxy_test_stream(
                 .map(|stream| Box::new(stream) as Box<dyn NetworkTestStream>)
                 .map_err(|err| format!("经代理 {} 出网失败: {err}", server.display()).into())
         },
-        Some(ProxyLink::Command(command)) => {
-            crate::ssh_proxy::connect_command(command, NETWORK_TEST_HOST, NETWORK_TEST_PORT)
-                .await
-                .map(|stream| Box::new(stream) as Box<dyn NetworkTestStream>)
-                .map_err(|err| format!("自定义代理命令出网失败: {err}").into())
+        Some(ProxyLink::Command(_)) => {
+            Err("网络设置测试缺少 SSH 目标，不能执行 OpenSSH ProxyCommand".into())
         },
         Some(ProxyLink::Jump(spec)) => {
             let (jump_destination, jump_profile) = tokio::task::spawn_blocking({
@@ -1492,6 +1546,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_openssh_proxy_command_from_resolved_config() {
+        let command =
+            "C:/PROGRA~1/Coder/bin/coder.exe ssh --stdio --ssh-host-prefix coder. %h";
+        let config =
+            format!("user deploy\nhostname coder.workspace\nport 22\nproxycommand {command}\n");
+        let destination = parse_resolved_config("deploy@coder.workspace", &config).unwrap();
+        assert_eq!(destination.original_host, "coder.workspace");
+        assert_eq!(destination.proxy_command.as_deref(), Some(command));
+    }
+
+    /// 普通 SSH 参数里的冒号属于主机名（`ssh -G prod:blue` 正常解析），既不该
+    /// 被当端口解析失败，也不该被静默截断——`%n` 与连接池 key 都依赖它。
+    #[test]
+    fn colon_aliases_survive_resolved_config() {
+        let config = "user deploy\nhostname 192.0.2.10\nport 22\n";
+        let destination = parse_resolved_config("prod:blue", config).expect("冒号别名必须可用");
+        assert_eq!((destination.host.as_str(), destination.port), ("192.0.2.10", 22));
+        assert_eq!(destination.original_host, "prod:blue");
+
+        let numeric = parse_resolved_config("deploy@prod:2024", config).unwrap();
+        assert_eq!(numeric.original_host, "prod:2024", "数字后缀不是端口");
+        // 只有显式 ssh:// URI 才有端口分量。
+        let uri = parse_resolved_config("ssh://deploy@prod:2024", config).unwrap();
+        assert_eq!(uri.original_host, "prod");
+    }
+
+    #[test]
     fn proxy_test_timeout_copy_matches_shared_budget() {
         assert_eq!(super::proxy_test_timeout_message(), "网络测试超时（12 秒无响应）");
         assert_eq!(super::TEST_TIMEOUT.as_secs(), 12);
@@ -1510,11 +1591,21 @@ mod tests {
             Some(ProxyLink::Server(_))
         ));
 
-        let mut jump_target = direct_target;
+        let mut jump_target = direct_target.clone();
         jump_target.proxy_jump = Some("bastion.internal".to_owned());
+        jump_target.proxy_command = Some("ssh -W [%h]:%p bastion.internal".to_owned());
         assert_eq!(
             resolve_network_proxy(&global, &jump_target).unwrap(),
             Some(ProxyLink::Jump("bastion.internal".to_owned()))
+        );
+
+        let command =
+            "C:/PROGRA~1/Coder/bin/coder.exe ssh --stdio --ssh-host-prefix coder. %h";
+        let mut command_target = direct_target;
+        command_target.proxy_command = Some(command.to_owned());
+        assert_eq!(
+            resolve_network_proxy(&global, &command_target).unwrap(),
+            Some(ProxyLink::Command(command.to_owned()))
         );
     }
 
