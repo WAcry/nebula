@@ -247,7 +247,7 @@ fn parse_host_port(host_port: &str) -> io::Result<(String, u16)> {
 }
 
 fn parse_resolved_config(original: &str, text: &str) -> Option<SshDestination> {
-    let original_host = original_host(original).ok()?;
+    let original_host = original_host(original);
     let mut user = None;
     let mut host = None;
     let mut port = None;
@@ -283,10 +283,17 @@ fn parse_resolved_config(original: &str, text: &str) -> Option<SshDestination> {
     })
 }
 
-fn original_host(value: &str) -> io::Result<String> {
-    let address = value.trim().strip_prefix("ssh://").unwrap_or(value.trim());
-    let host_port = address.rsplit_once('@').map_or(address, |(_, host_port)| host_port);
-    parse_host_port(host_port).map(|(host, _)| host)
+/// `%n` 与连接池要的是命令行上的原始主机名。普通 `[user@]host` 参数里的冒号
+/// 属于主机名本身（OpenSSH 用 `-p` 指定端口，`Host prod:blue` 是合法别名），
+/// 只有 `ssh://` URI 才带端口分量。这个函数不返回错误：`%n` 的辅助信息解析
+/// 不出来，也不该作废一份已经成功的 `ssh -G` 结果。
+fn original_host(value: &str) -> String {
+    let value = value.trim();
+    let Some(uri) = value.strip_prefix("ssh://") else {
+        return value.rsplit_once('@').map_or(value, |(_, host)| host).to_owned();
+    };
+    let host_port = uri.rsplit_once('@').map_or(uri, |(_, host_port)| host_port);
+    parse_host_port(host_port).map_or_else(|_| host_port.to_owned(), |(host, _)| host)
 }
 
 fn find_ssh() -> PathBuf {
@@ -1547,6 +1554,22 @@ mod tests {
         let destination = parse_resolved_config("deploy@coder.workspace", &config).unwrap();
         assert_eq!(destination.original_host, "coder.workspace");
         assert_eq!(destination.proxy_command.as_deref(), Some(command));
+    }
+
+    /// 普通 SSH 参数里的冒号属于主机名（`ssh -G prod:blue` 正常解析），既不该
+    /// 被当端口解析失败，也不该被静默截断——`%n` 与连接池 key 都依赖它。
+    #[test]
+    fn colon_aliases_survive_resolved_config() {
+        let config = "user deploy\nhostname 192.0.2.10\nport 22\n";
+        let destination = parse_resolved_config("prod:blue", config).expect("冒号别名必须可用");
+        assert_eq!((destination.host.as_str(), destination.port), ("192.0.2.10", 22));
+        assert_eq!(destination.original_host, "prod:blue");
+
+        let numeric = parse_resolved_config("deploy@prod:2024", config).unwrap();
+        assert_eq!(numeric.original_host, "prod:2024", "数字后缀不是端口");
+        // 只有显式 ssh:// URI 才有端口分量。
+        let uri = parse_resolved_config("ssh://deploy@prod:2024", config).unwrap();
+        assert_eq!(uri.original_host, "prod");
     }
 
     #[test]
